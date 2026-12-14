@@ -33,6 +33,9 @@ URL_FUERA_SERVICIO=URL_FUERA_SERVICIO
 URL_PUBLICADOS=URL_PUBLICADOS
 URL_ENVIO_RESPUESTAS=URL_ENVIO_RESPUESTAS
 
+# --- PostgreSQL (histórico) ---
+DATABASE_URL=postgresql://usuario:password@host:5432/base
+
 # --- Hojas de Google Sheets ---
 SHEET_ID=id_de_la_hoja_de_calculo_principal
 SHEET_ID_MONITOREO=id_de_la_hoja_de_monitoreo
@@ -99,9 +102,9 @@ GCP_UNIVERSE_DOMAIN=googleapis.com
     ```
 
     `rechazos` guarda registros nuevos en Sheets y envía alertas. `historico_diario`
-    consulta los publicados del día actual en CDMX; `pendientes` consulta los escritos
-    de respuesta y rechazos pendientes. Estas dos tareas devuelven un DataFrame y
-    muestran el total extraído; no tienen persistencia ni notificaciones configuradas.
+    consulta todos los publicados y los guarda en PostgreSQL; `pendientes` consulta
+    los escritos de respuesta y rechazos pendientes y actualiza Google Sheets.
+    Ambas tareas devuelven un DataFrame y muestran el total extraído.
     Todas las tareas usan Chromium en modo headless y omiten fines de semana en CDMX.
 
 ## Estructura del código
@@ -114,7 +117,8 @@ GCP_UNIVERSE_DOMAIN=googleapis.com
 | `app/notifier.py` | Tarjetas de Google Chat y resumen por Telegram. |
 | `app/scraper/cnbv_client.py` | Inicio de sesión y cierre garantizado del navegador. |
 | `app/scraper/task_rechazos.py` | Extracción y coordinación del guardado y las alertas de rechazos. |
-| `app/scraper/task_historico.py` | Extracción de publicados y clasificación por expediente. |
+| `app/scraper/task_historico.py` | Extracción de publicados y coordinación del upsert. |
+| `app/historico_database.py` | Validación y upsert transaccional del histórico en PostgreSQL. |
 | `app/scraper/task_pendientes.py` | Extracción de pendientes por área y tipo de respuesta. |
 
 `app/main copy.py` delega al punto de entrada principal y acepta los mismos argumentos.
@@ -122,11 +126,25 @@ Para consultar otro intervalo desde Python, usa
 `await ejecutar_extraccion_historica(date_start, date_end)` del módulo
 `app.scraper.task_historico`, con fechas `datetime`.
 
+El histórico usa `DATABASE_URL` y la tabla existente
+`public.requerimientos_publicados`. El upsert utiliza el índice único
+`(folio, anio, area)`: insertar de nuevo un mismo folio, año y área actualiza
+sus datos y enlaces sin crear otra fila. El ID lo genera PostgreSQL.
+Se validan fechas, enteros y campos obligatorios antes de escribir; las filas
+repetidas dentro de una carga conservan la última aparición. Toda la carga se
+confirma en una transacción y cualquier error revierte los cambios y se propaga.
+Sin fechas se consulta todo el histórico; con una sola fecha se consulta ese día.
+
 Las pruebas usan servicios simulados y no envían mensajes ni modifican hojas:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+Pruebas del histórico: `python -m unittest test_historico -v`.
+Para incluir la prueba real de upsert y rollback, configura
+`HISTORICO_TEST_DATABASE_URL` con una conexión PostgreSQL que permita crear tablas
+temporales. La prueba solo escribe en una tabla temporal de su propia sesión.
 
 ---
 

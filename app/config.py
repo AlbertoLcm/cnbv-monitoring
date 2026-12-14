@@ -11,6 +11,7 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 TIMEZONE = ZoneInfo("America/Mexico_City")
 
 CONFIG = {
+    "DATABASE_URL": os.getenv("DATABASE_URL"),
     "SHEET_ID": os.getenv("SHEET_ID"),
     "SHEET_ID_MONITOREO": os.getenv("SHEET_ID_MONITOREO"),
     "CNBV_USER": os.getenv("CNBV_USER"),

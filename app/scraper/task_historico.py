@@ -1,12 +1,14 @@
 """Extracción de oficios publicados por fecha y área."""
 
+import asyncio
 from datetime import datetime
 from typing import List, Optional
 
 import pandas as pd
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError
 
-from app.config import AREAS, MAP_CLASIFICACION_OFICIOS, TIMEZONE, URLS
+from app.config import AREAS, URLS
+from app.historico_database import guardar_historico
 from app.scraper.cnbv_client import abrir_sesion_cnbv
 
 
@@ -29,13 +31,16 @@ async def extraer_datos_tabla_js(page: Page) -> pd.DataFrame:
 
                 data.push({
                     row_index: i + 1,
-                    "Oficio Autoridad": tds[5].innerText.trim(),
-                    Expediente: tds[6].innerText.trim(),
-                    Publicacion: tds[7].innerText.trim(),
-                    Plazo: tds[9].innerText.trim(),
-                    URL_oficio: link1 ? link1.href : "",
-                    URL_req:    link2 ? link2.href : "",
-                    URL_xml:    link3 ? link3.href : "",
+                    folio: tds[3].innerText.trim(),
+                    anio: tds[4].innerText.trim(),
+                    oficio_cnbv: tds[5].innerText.trim(),
+                    expediente: tds[6].innerText.trim(),
+                    fecha_publicacion: tds[7].innerText.trim(),
+                    fecha_disponibilidad: tds[8].innerText.trim(),
+                    plazo: tds[9].innerText.trim(),
+                    url_oficio: link1 ? link1.href : "",
+                    url_requerimiento:    link2 ? link2.href : "",
+                    url_xml:    link3 ? link3.href : "",
                 });
             }
             return data;
@@ -43,45 +48,24 @@ async def extraer_datos_tabla_js(page: Page) -> pd.DataFrame:
     """
 
     datos_crudos = await page.evaluate(js_script)
-    df = pd.DataFrame(datos_crudos)
-
-    if not df.empty:
-        df["Expediente Corto"] = df["Expediente"].apply(
-            lambda x: x[-10:] if isinstance(x, str) and len(x) >= 10 else x
-        )
-        df["Clasificacion"] = df["Expediente"].apply(
-            lambda x: MAP_CLASIFICACION_OFICIOS.get(x[2:4], "Sin Clasificación")
-            if isinstance(x, str) and len(x) >= 4
-            else "Sin Clasificación"
-        )
-        for col in ["Oficio", "Req", "XML"]:
-            if col not in df.columns:
-                df[col] = "PENDIENTE"
-        for col in ["Archivo Oficio", "Archivo Req", "Archivo XML"]:
-            if col not in df.columns:
-                df[col] = ""
-
-    return df
+    return pd.DataFrame(datos_crudos)
 
 
-async def ejecutar_extraccion_publicados(page: Page, date_start: datetime, date_end: datetime) -> pd.DataFrame:
+async def ejecutar_extraccion_publicados(
+    page: Page,
+    date_start: Optional[datetime] = None,
+    date_end: Optional[datetime] = None,
+) -> pd.DataFrame:
     """
     Extrae todos los oficios publicados por fecha seleccionada de todas las áreas
     Consultado el apartado Requerimientos / Publicados
     """
 
-    if not isinstance(date_start, datetime) or not isinstance(date_end, datetime):
-        print("[ERROR] Las fechas proporcionadas no son objetos datetime válidos.")
-        return pd.DataFrame()
-
-    if date_start > date_end:
-        print("[ERROR] La fecha de inicio no puede ser mayor que la fecha de fin.")
-        return pd.DataFrame()
-
-
-    date_start_str = date_start.strftime("%Y-%m-%d")
-    date_end_str = date_end.strftime("%Y-%m-%d")
-
+    if date_start is not None or date_end is not None:
+        if not isinstance(date_start, datetime) or not isinstance(date_end, datetime):
+            raise ValueError("El intervalo requiere dos fechas datetime válidas")
+        if date_start > date_end:
+            raise ValueError("La fecha de inicio no puede ser mayor que la fecha de fin")
 
     try:
         await page.goto(URLS['PUBLICADOS'], wait_until="domcontentloaded", timeout=5_000)
@@ -92,8 +76,9 @@ async def ejecutar_extraccion_publicados(page: Page, date_start: datetime, date_
             print(f"--- Consultando: {area} ---")
             await page.select_option("#ctl00_DefaultPlaceholder_ComboBoxAreas", label=area)
             await page.select_option("#ctl00_DefaultPlaceholder_ComboBoxEstatusOficio", label="Todos")
-            await page.fill("#ctl00_DefaultPlaceholder_TextFechaPublicacion1", date_start_str)
-            await page.fill("#ctl00_DefaultPlaceholder_TextFechaPublicacion2", date_end_str)
+            # Sin intervalo se consulta todo el histórico, como en la carga inicial.
+            await page.fill("#ctl00_DefaultPlaceholder_TextFechaPublicacion1", date_start.strftime("%Y-%m-%d") if date_start else "")
+            await page.fill("#ctl00_DefaultPlaceholder_TextFechaPublicacion2", date_end.strftime("%Y-%m-%d") if date_end else "")
             await page.get_by_role("button", name="Consultar").click()
 
             try:
@@ -121,16 +106,15 @@ async def ejecutar_extraccion_publicados(page: Page, date_start: datetime, date_
                         conteo_previo = conteo_actual
                     intentos += 1
 
-            except PlaywrightTimeoutError:
-                print(f"    No se encontraron datos para '{area}'. Continuando con la siguiente área.")
-                continue
+            except PlaywrightTimeoutError as exc:
+                raise RuntimeError(f"No se pudo consultar la tabla de publicados: {area}") from exc
 
             df_area = await extraer_datos_tabla_js(page)
             if df_area.empty:
                 print(f"    No se encontraron registros para '{area}'.")
                 continue
 
-            df_area["Area"] = area
+            df_area["area"] = area
             dataframes_por_area.append(df_area)
             print(f"    Oficios totales: {len(df_area)} preparados.")
 
@@ -143,20 +127,19 @@ async def ejecutar_extraccion_publicados(page: Page, date_start: datetime, date_
         return df_resultado
 
     except Exception as e:
-        print(f"[ERROR CRÍTICO] Fallo en navegación o extracción: {e}")
-        return pd.DataFrame()
+        raise RuntimeError("Falló la extracción del histórico; no se guardaron datos") from e
 
 
 async def ejecutar_extraccion_historica(
     date_start: Optional[datetime] = None,
     date_end: Optional[datetime] = None,
 ) -> pd.DataFrame:
-    """Consulta el día actual en CDMX, o el intervalo proporcionado."""
-    if date_start is None:
-        date_start = datetime.now(TIMEZONE)
-    if date_end is None:
+    """Consulta todos los publicados (o un intervalo) y hace upsert en PostgreSQL."""
+    if date_start is not None and date_end is None:
         date_end = date_start
     async with abrir_sesion_cnbv() as page:
         if page is None:
-            return pd.DataFrame()
-        return await ejecutar_extraccion_publicados(page, date_start, date_end)
+            raise RuntimeError("No fue posible abrir sesión en CNBV para el histórico")
+        resultado = await ejecutar_extraccion_publicados(page, date_start, date_end)
+    await asyncio.to_thread(guardar_historico, resultado)
+    return resultado
